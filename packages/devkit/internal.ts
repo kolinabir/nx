@@ -285,6 +285,7 @@ export {
   getFilesInDirectoryUsingContext,
   getGeneratorInformation,
   getGlobPatternsFromPackageManagerWorkspaces,
+  getInvocationAncestorPids,
   getLastValueFromAsyncIterableIterator,
   getLatestCommitSha,
   getLockFileName,
