@@ -1,3 +1,4 @@
+import { readJsonFile } from '../../../utils/fileutils';
 import { resolveFromWorkspace } from '../../../utils/installation-directory';
 import { workspaceRoot } from '../../../utils/workspace-root';
 import { existsSync } from 'fs';
@@ -123,6 +124,25 @@ export function getRootTsConfigPath(): string | null {
 }
 
 const customConditionsCache = new Map<string, string[]>();
+
+/**
+ * The `customConditions` a tsconfig sets itself, or `null` when it extends
+ * another config and only TypeScript can say what it inherits. Every nx
+ * process that starts plugin workers asks for the root config's conditions, so
+ * the common case must not load the TypeScript compiler.
+ */
+function readOwnCustomConditions(tsConfigPath: string): unknown[] | null {
+  let tsConfig: { extends?: unknown; compilerOptions?: Record<string, any> };
+  try {
+    tsConfig = readJsonFile(tsConfigPath);
+  } catch {
+    return null;
+  }
+  if (!tsConfig || typeof tsConfig !== 'object' || 'extends' in tsConfig) {
+    return null;
+  }
+  return tsConfig.compilerOptions?.customConditions ?? [];
+}
 export function getRootTsConfigCustomConditions(
   root: string = workspaceRoot
 ): string[] {
@@ -140,9 +160,11 @@ export function getRootTsConfigCustomConditions(
       continue;
     }
     try {
-      const options = readTsConfigOptions(tsConfigPath);
-      if (Array.isArray(options.customConditions)) {
-        conditions = options.customConditions.filter(
+      const customConditions =
+        readOwnCustomConditions(tsConfigPath) ??
+        readTsConfigOptions(tsConfigPath).customConditions;
+      if (Array.isArray(customConditions)) {
+        conditions = customConditions.filter(
           (c): c is string => typeof c === 'string'
         );
       }
