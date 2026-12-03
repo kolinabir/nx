@@ -9,13 +9,21 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import type { PluginConfiguration } from '../../../config/nx-json';
 import {
   hashDaemonClientEnv,
   isClientGraphEnvVar,
 } from '../../../daemon/client/daemon-environment';
-import { hashArray, hashObject } from '../../../hasher/file-hasher';
+import { hashArray, hashFile, hashObject } from '../../../hasher/file-hasher';
 import { workspaceDataDirectory } from '../../../utils/cache-directory';
 import { readJsonFile, writeJsonFile } from '../../../utils/fileutils';
 import { logger } from '../../../utils/logger';
@@ -23,6 +31,7 @@ import { NX_TMP_DIR } from '../../../utils/nx-tmp-dir';
 import { canonicalDir } from '../../../utils/owned-private-dir';
 import { nxVersion } from '../../../utils/versions';
 import { globWithWorkspaceContext } from '../../../utils/workspace-context';
+import { workspaceRoot } from '../../../utils/workspace-root';
 import type { FileMap, ProjectGraph } from '../../../config/project-graph';
 import type { RawProjectGraphDependency } from '../../project-graph-builder';
 import type {
@@ -59,6 +68,12 @@ import type { EnvReads } from './env-reads';
  * therefore carry forward from the previous entry, and the first entry comes
  * from a call made with plugin caches off. Their cache files are rewritten on
  * every run, so they are not inputs themselves.
+ *
+ * Entries live in the workspace data directory and hold on another machine
+ * that restores it. Paths are stored relative to the workspace or the home
+ * directory, and each file keeps its stat, checked first, and a portable part
+ * checked when the stat differs: the package version for a file in a package
+ * installed outside the workspace, its content hash otherwise.
  */
 
 type CreateNodesResults = Array<
@@ -135,12 +150,90 @@ function describe(s: BigIntStats): string {
   return `${s.ino}:${s.size}:${s.mtimeNs}:${ownCtime(s) ?? '-'}`;
 }
 
-function fingerprint(path: string): string {
-  try {
-    return describe(statSync(path, { bigint: true }));
-  } catch {
-    return '-';
+const home = homedir();
+
+/**
+ * How a path is stored: relative to the workspace, or to the home directory as
+ * `~/...`, so an entry restored on another machine names the same files.
+ */
+function toStored(path: string): string {
+  if (isUnder(path, workspaceRoot)) {
+    return relative(workspaceRoot, path).split(sep).join('/') || '.';
   }
+  if (isUnder(path, home)) {
+    return `~/${relative(home, path).split(sep).join('/')}`;
+  }
+  return path;
+}
+
+function fromStored(path: string): string {
+  if (path.startsWith('~/')) return join(home, path.slice(2));
+  return isAbsolute(path) ? path : join(workspaceRoot, path);
+}
+
+const NODE_MODULES = `${sep}node_modules${sep}`;
+
+/**
+ * `name@version` of the installed package a file outside the workspace belongs
+ * to, such as a globally installed tool, or `null`.
+ */
+function packageOf(
+  path: string,
+  versions: Map<string, string | null>
+): string | null {
+  const at = path.lastIndexOf(NODE_MODULES);
+  if (at < 0) return null;
+  const rest = path.slice(at + NODE_MODULES.length).split(sep);
+  const nameLength = rest[0]?.startsWith('@') ? 2 : 1;
+  if (rest.length <= nameLength) return null;
+  const root =
+    path.slice(0, at + NODE_MODULES.length) +
+    rest.slice(0, nameLength).join(sep);
+  if (!versions.has(root)) {
+    try {
+      const { name, version } = readJsonFile<{
+        name?: string;
+        version?: string;
+      }>(join(root, 'package.json'));
+      versions.set(root, name && version ? `${name}@${version}` : null);
+    } catch {
+      versions.set(root, null);
+    }
+  }
+  return versions.get(root) ?? null;
+}
+
+/**
+ * What identifies a file's contents on any machine: its package version for a
+ * file in a package installed outside the workspace, its content hash otherwise.
+ */
+function portableFingerprint(
+  path: string,
+  versions: Map<string, string | null> = new Map()
+): string {
+  const pkg = isUnder(path, workspaceRoot) ? null : packageOf(path, versions);
+  return pkg ? `pkg:${pkg}` : `hash:${hashFile(path) ?? '-'}`;
+}
+
+/**
+ * The fingerprint a recorded input holds with now, or `null` when it changed.
+ * Its stat answers on the machine that recorded it; a stat that differs, as on
+ * another machine, falls back to the portable part and takes the new stat.
+ */
+function inputHolds(stored: string, fp: string): string | null {
+  const path = fromStored(stored);
+  let s: BigIntStats;
+  try {
+    s = statSync(path, { bigint: true });
+  } catch {
+    return fp === '-' ? fp : null;
+  }
+  if (fp === '-') return null;
+  const split = fp.indexOf('|');
+  const stat = describe(s);
+  if (stat === fp.slice(0, split)) return fp;
+  const portable = fp.slice(split + 1);
+  return portableFingerprint(path) === portable ? `${stat}|${portable}` : null;
 }
 
 /** The directory's entry names, or `-` when it cannot be listed. */
@@ -269,17 +362,20 @@ function identityOf(
   plugin: PluginConfiguration
 ): string[] {
   const config = typeof plugin === 'string' ? { plugin } : plugin;
+  // Default plugins are named by absolute path, which differs between checkouts.
+  const portable = (p: string) => (isAbsolute(p) ? toStored(p) : p);
   return [
     nxVersion,
     process.platform,
-    name,
+    portable(name),
     String(index ?? ''),
     JSON.stringify([
-      config?.plugin,
+      config?.plugin && portable(config.plugin),
       config?.options,
       config?.include,
       config?.exclude,
     ]),
+    process.arch,
   ];
 }
 
@@ -312,31 +408,45 @@ function mergeEnvReads(a: EnvReads | undefined, b: EnvReads): EnvReads {
     : b;
 }
 
-/** Whether every recorded file and listing still matches. */
+/**
+ * The recorded inputs with this machine's stats when every recorded file and
+ * listing still matches, or `null`.
+ */
 function unchanged(
   plugin: string,
   { inputs, listings }: Fingerprints,
   log = true
-): boolean {
+): Fingerprints['inputs'] | null {
+  const holding: Fingerprints['inputs'] = [];
   for (const [path, fp] of inputs) {
-    if (fingerprint(path) !== fp) {
+    const now = inputHolds(path, fp);
+    if (now === null) {
       if (log) {
         logger.verbose(`[plugin-evaluation-cache] ${plugin}: ${path} changed`);
       }
-      return false;
+      return null;
     }
+    holding.push([path, now]);
   }
   for (const [dir, names] of listings ?? []) {
-    if (listingFingerprint(dir) !== names) {
+    if (listingFingerprint(fromStored(dir)) !== names) {
       if (log) {
         logger.verbose(
           `[plugin-evaluation-cache] ${plugin}: ${dir} entries changed`
         );
       }
-      return false;
+      return null;
     }
   }
-  return true;
+  return holding;
+}
+
+/** Whether checking `inputs` took on new stats, so the entry should be saved. */
+function restatted(
+  before: Fingerprints['inputs'],
+  after: Fingerprints['inputs']
+): boolean {
+  return after.some(([, fp], i) => fp !== before[i][1]);
 }
 
 /**
@@ -348,8 +458,12 @@ function fingerprintTrace(
   paths: Iterable<string>,
   dirs: Iterable<string>,
   written: ReadonlySet<string>,
-  startedNs: bigint
+  startedNs: bigint,
+  previous?: Fingerprints | null
 ): Fingerprints | null {
+  // A file whose stat matches the previous entry keeps its portable part.
+  const known = new Map(previous?.inputs ?? []);
+  const versions = new Map<string, string | null>();
   const changed = (path: string) => {
     logger.verbose(
       `[plugin-evaluation-cache] not caching ${plugin}: ${path} changed while it ran`
@@ -379,12 +493,16 @@ function fingerprintTrace(
       // Opening a directory is not reading its entries. Listing it is.
       if (s.isDirectory()) continue;
       if (changedDuringCall(s)) return changed(path);
-      fp = describe(s);
+      const stat = describe(s);
+      const before = known.get(toStored(path));
+      fp = before?.startsWith(`${stat}|`)
+        ? before
+        : `${stat}|${portableFingerprint(path, versions)}`;
     } catch {
       // Gone because the run removed what it wrote: absent is what it left.
       if (!written.has(path) && removedDuringCall(path)) return changed(path);
     }
-    inputs.push([path, fp]);
+    inputs.push([toStored(path), fp]);
   }
 
   const listings: Fingerprints['listings'] = [];
@@ -397,7 +515,7 @@ function fingerprintTrace(
     } catch {
       if (removedDuringCall(dir)) return changed(dir);
     }
-    listings.push([dir, fp]);
+    listings.push([toStored(dir), fp]);
   }
   return { inputs, listings };
 }
@@ -425,18 +543,25 @@ export class LoadResultCache<T> {
     return hashArray([...this.identity, ...nxEnv(), ...envInputs(env)]);
   }
 
-  lookup(): T | null {
-    let entry: Fingerprints & { key: string; env: EnvReads; result: T };
+  private read():
+    | (Fingerprints & { key: string; env: EnvReads; result: T })
+    | null {
     try {
-      entry = readJsonFile(this.cachePath);
+      return readJsonFile(this.cachePath);
     } catch {
       return null;
     }
-    return entry.env &&
-      entry.key === this.key(entry.env) &&
-      unchanged(this.identity[3], entry)
-      ? entry.result
-      : null;
+  }
+
+  lookup(): T | null {
+    const entry = this.read();
+    if (!entry?.env || entry.key !== this.key(entry.env)) return null;
+    const inputs = unchanged(this.identity[3], entry);
+    if (!inputs) return null;
+    if (restatted(entry.inputs, inputs)) {
+      writeJsonFile(this.cachePath, { ...entry, inputs });
+    }
+    return entry.result;
   }
 
   store(result: T, call: CallReads, startedNs: bigint): void {
@@ -447,7 +572,8 @@ export class LoadResultCache<T> {
       call.reads.filter((p) => !isPluginCache(p)),
       call.listings.filter((d) => !isUnder(d, workspaceDataDirectory)),
       new Set(call.writes),
-      startedNs
+      startedNs,
+      this.read()
     );
     if (!fingerprints) return;
     mkdirSync(CACHE_DIR, { recursive: true });
@@ -532,9 +658,16 @@ class HookCache<T, Extra extends object = object> {
     return this.readEntry() !== null;
   }
 
-  /** Names one stored entry, so a result derived from it can key on it. */
+  /**
+   * Names what one stored entry holds, so a result derived from it can key on
+   * it. Stats are left out: they differ by machine and are refreshed on a hit.
+   */
   protected stampOf(entry: HookEntry<T>): string {
-    return hashObject([entry.key, entry.inputs, entry.listings]);
+    return hashObject([
+      entry.key,
+      entry.inputs.map(([path, fp]) => [path, fp.slice(fp.indexOf('|') + 1)]),
+      entry.listings,
+    ]);
   }
 
   /**
@@ -561,8 +694,13 @@ class HookCache<T, Extra extends object = object> {
         }
         continue;
       }
-      if (unchanged(this.plugin, entry, log) && (await accept(entry, log))) {
-        return entry;
+      const inputs = unchanged(this.plugin, entry, log);
+      if (inputs && (await accept(entry, log))) {
+        if (restatted(entry.inputs, inputs)) {
+          entries[i] = { ...entry, inputs };
+          writeJsonFile(this.cachePath, { entries });
+        }
+        return entries[i];
       }
     }
     return null;
@@ -596,21 +734,22 @@ class HookCache<T, Extra extends object = object> {
       }
       paths.add(path);
     }
-    for (const [path] of previous?.inputs ?? []) paths.add(path);
+    for (const [path] of previous?.inputs ?? []) paths.add(fromStored(path));
 
     const dirs = new Set<string>();
     for (const dir of call.listings) {
       // Plugin caches list their own directory as they rewrite it.
       if (!isUnder(dir, workspaceDataDirectory)) dirs.add(dir);
     }
-    for (const [dir] of previous?.listings ?? []) dirs.add(dir);
+    for (const [dir] of previous?.listings ?? []) dirs.add(fromStored(dir));
 
     const fingerprints = fingerprintTrace(
       this.plugin,
       paths,
       dirs,
       new Set(call.writes),
-      callStartedNs
+      callStartedNs,
+      previous ?? this.readEntry()
     );
     if (!fingerprints) return null;
     const env = mergeEnvReads(previous?.env, envOf(call));
@@ -633,11 +772,8 @@ class HookCache<T, Extra extends object = object> {
   }
 }
 
-function contextScope(context: {
-  workspaceRoot: string;
-  nxJsonConfiguration?: unknown;
-}): string[] {
-  return [context.workspaceRoot, hashObject(context.nxJsonConfiguration ?? {})];
+function contextScope(context: { nxJsonConfiguration?: unknown }): string[] {
+  return [hashObject(context.nxJsonConfiguration ?? {})];
 }
 
 export class CreateNodesCache extends HookCache<
